@@ -1,0 +1,9 @@
+{
+  "description": "A healing virtual pet raising game where the user completes tasks to adopt a pet, names it, cares for it, plays mini-games with it, and collects outfits, furniture and memories on the pet's own profile page.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "云宠小窝",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "yun-chong-xiao-wo"
+}

@@ -1,0 +1,24 @@
+# Dependencies and build output
+node_modules/
+dist/
+dist-cvm/
+*.tsbuildinfo
+.bun-cache/
+
+# Runtime data — NEVER commit: the game save database (contains player data)
+app.db
+app.db-*
+*.sqlite
+*.sqlite3
+
+# Local environment and editor files
+.env
+.env.*
+.DS_Store
+*.local
+
+# Space runtime artifacts
+.space-build/
+.space-build-cvm/
+.harness/
+audits/
