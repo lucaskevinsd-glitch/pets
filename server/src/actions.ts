@@ -137,16 +137,141 @@ const stateResponse = z.object({ state: publicStateSchema });
 
 // ---------- Save load / store ----------
 
+/**
+ * A stored save that cannot be read back safely (unparseable JSON, or a
+ * shape downstream code cannot use). Throwing this aborts the action
+ * before any write runs: a corrupt save must never be silently replaced
+ * by a fresh one. The message names the reason but never includes save
+ * content.
+ */
+export class SaveCorruptError extends Error {
+  constructor(reason: string) {
+    super(`存档无法读取（${reason}），已停止本次操作，原始存档未被修改。`);
+    this.name = "SaveCorruptError";
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+/**
+ * Conservative shape check for a parsed save document. Only rejects data
+ * that code below cannot safely use — a wrong-typed core field would
+ * otherwise be mutated (e.g. arithmetic on a string stat produces NaN)
+ * and then persisted by storeSave().
+ *
+ * Missing optional fields are NOT rejected: old saves predate many of
+ * them (vet, finds, wish, ferretStash, …) and every reader tolerates
+ * their absence. `version` is not required either.
+ */
+function assertSaveShape(parsed: unknown): SaveData {
+  if (!isPlainObject(parsed)) throw new SaveCorruptError("存档不是对象");
+  const s = parsed;
+
+  if (s.phase !== "onboarding" && s.phase !== "adopt" && s.phase !== "home") {
+    throw new SaveCorruptError("phase 异常");
+  }
+  const tasks = s.adoptTasks;
+  if (
+    !isPlainObject(tasks)
+    || typeof tasks.nest !== "boolean"
+    || typeof tasks.bowl !== "boolean"
+    || typeof tasks.toy !== "boolean"
+  ) {
+    throw new SaveCorruptError("adoptTasks 异常");
+  }
+  if (!isFiniteNumber(s.coins)) throw new SaveCorruptError("coins 异常");
+  if (!isPlainObject(s.inventory)) throw new SaveCorruptError("inventory 异常");
+  if (!Array.isArray(s.ownedDecor) || !Array.isArray(s.placedDecor)) {
+    throw new SaveCorruptError("ownedDecor/placedDecor 异常");
+  }
+  const daily = s.daily;
+  if (
+    !isPlainObject(daily)
+    || typeof daily.date !== "string"
+    || !isPlainObject(daily.progress)
+    || !Array.isArray(daily.claimed)
+  ) {
+    throw new SaveCorruptError("daily 异常");
+  }
+  if (!Array.isArray(s.album) || !Array.isArray(s.diary)) {
+    throw new SaveCorruptError("album/diary 异常");
+  }
+  if (!isFiniteNumber(s.lastSeenAt)) throw new SaveCorruptError("lastSeenAt 异常");
+
+  // A pet is either absent (null / missing key) or a usable object. Its
+  // stats are validated because settle() does arithmetic on them — a
+  // string stat would silently become NaN and then be persisted.
+  if (s.pet !== null && s.pet !== undefined) {
+    const p = s.pet;
+    if (!isPlainObject(p)) throw new SaveCorruptError("pet 异常");
+    if (
+      typeof p.speciesId !== "string"
+      || typeof p.name !== "string"
+      || !isFiniteNumber(p.adoptedAt)
+      || typeof p.message !== "string"
+    ) {
+      throw new SaveCorruptError("pet 基本信息异常");
+    }
+    for (const key of ["hunger", "mood", "clean", "energy", "health", "intimacyXp", "weightKg"] as const) {
+      if (!isFiniteNumber(p[key])) throw new SaveCorruptError(`pet.${key} 异常`);
+    }
+    if (typeof p.sleeping !== "boolean" || !Array.isArray(p.talents) || !isPlainObject(p.outfit)) {
+      throw new SaveCorruptError("pet 状态异常");
+    }
+    const counts = p.counts;
+    if (!isPlainObject(counts)) throw new SaveCorruptError("pet.counts 异常");
+    for (const key of ["feeds", "baths", "pets", "games", "sleeps"] as const) {
+      if (!isFiniteNumber(counts[key])) throw new SaveCorruptError(`pet.counts.${key} 异常`);
+    }
+  }
+
+  // Collection fields settle() writes into: absent is fine (old saves),
+  // present-but-wrong-type is not safe to use.
+  const containers: Array<[string, (v: unknown) => boolean]> = [
+    ["finds", isPlainObject],
+    ["visitorVisits", isPlainObject],
+    ["diarySeen", Array.isArray],
+    ["offlineStorySeen", Array.isArray],
+    ["weeklyGoalHistory", Array.isArray],
+    ["achievementsDone", Array.isArray],
+    ["basket", Array.isArray],
+    ["ferretStash", Array.isArray],
+    ["gameDay", isPlainObject],
+    ["vet", isPlainObject],
+  ];
+  for (const [key, check] of containers) {
+    const v = s[key];
+    if (v !== undefined && v !== null && !check(v)) {
+      throw new SaveCorruptError(`${key} 异常`);
+    }
+  }
+
+  return parsed as unknown as SaveData;
+}
+
 async function loadSave(ctx: Ctx): Promise<SaveData> {
   const db = ctx.db<typeof schema>();
+  // A database read failure must never be mistaken for "no save yet":
+  // it propagates here, so no caller reaches storeSave() afterwards.
   const rows = await db.select().from(schema.gameSave).where(eq(schema.gameSave.id, 1));
   const row = rows[0];
+  // No row at all means a genuinely new player: only then is a fresh
+  // initial save created. A row that exists but cannot be read is an
+  // error, never a fresh start.
   if (!row) return initialSave(Date.now());
+  let parsed: unknown;
   try {
-    return JSON.parse(row.state) as SaveData;
+    parsed = JSON.parse(row.state);
   } catch {
-    return initialSave(Date.now());
+    throw new SaveCorruptError("JSON 解析失败");
   }
+  return assertSaveShape(parsed);
 }
 
 async function storeSave(ctx: Ctx, save: SaveData): Promise<void> {
